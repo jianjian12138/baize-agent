@@ -1,4 +1,4 @@
-# 白泽引擎 (Baize Agent) V49.0.1 对标与基准测试规范
+# 白泽引擎 (Baize Agent) V50.0.0 对标与基准测试规范
 
 > **定位**：对标 **Hermes-Agent**、**Pi-Agent**、**Codex** 与 **DeepSeek-Harness** 的核心能力与架构设计，在**纯 Python 标准库零外部依赖**的基石上，实现超越业界主流 Agent 的确定性工程门禁、高并发编排与极致交互体验。
 
@@ -6,7 +6,7 @@
 
 ## 一、主流 Agent 综合能力对比矩阵
 
-| 能力维度 | **白泽引擎 (Baize Agent V49.0.1)** | **Hermes-Agent** | **Pi-Agent** | **Codex / DeepSeek** |
+| 能力维度 | **白泽引擎 (Baize Agent V50.0.0)** | **Hermes-Agent** | **Pi-Agent** | **Codex / DeepSeek** |
 |---|:---:|:---:|:---:|
 | **运行时依赖** | **0 (纯 Python 标准库)** | 需要外部 pip 依赖 | 需要 npm / pip 依赖 | 需要专有闭源生态 |
 | **部署与隔离** | **极佳 (单目录即拷即跑，断网可用)** | 较难 (需安装依赖) | 较难 | 难 (依赖云端) |

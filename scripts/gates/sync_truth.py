@@ -425,11 +425,12 @@ def measure_config_keys() -> tuple[int, int]:
     tree = ast.parse(src)
     keys: list[str] = []
     for node in tree.body:
-        if (
-            isinstance(node, ast.Assign)
-            and any(isinstance(t, ast.Name) and t.id == "_DEFAULTS" for t in node.targets)
-            and isinstance(node.value, ast.Dict)
-        ):
+        target_names = (
+            [t.id for t in node.targets if isinstance(t, ast.Name)]
+            if isinstance(node, ast.Assign)
+            else ([node.target.id] if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) else [])
+        )
+        if any(n in ("_DEFAULTS", "_SPEC") for n in target_names) and isinstance(node.value, ast.Dict):
             keys = [
                 k.value for k in node.value.keys
                 if isinstance(k, ast.Constant) and isinstance(k.value, str)
@@ -447,6 +448,8 @@ def measure_subcommands() -> int:
     """Distinct argparse subcommand names registered in baize/cli.py."""
     src = (ROOT / "baize" / "interfaces" / "cli.py").read_text(encoding="utf-8")
     subs = set(re.findall(r'add_parser\(\s*"([^"]+)"', src))
+    if not subs:
+        subs = set(re.findall(r'\(\s*"([^"]+)"\s*,\s*cmd_', src))
     if not subs:
         raise SystemExit(
             "TRUTH ERROR: found no add_parser() calls in baize/cli.py. If the CLI was "

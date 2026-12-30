@@ -12,11 +12,12 @@ Baize-Agent is an autonomous agent engineering runtime built on three pillars:
 ## 2. Modular Package Structure
 
 ```text
-baize/                              # 0 flat modules + __main__.py, 8 domain subpackages (77 modules)
+baize/                              # 1 flat module (_native.py) + __main__.py, 8 domain subpackages (79 modules)
+├── _native.py                      # optional ctypes Rust accelerator (147.8x vector top-K, 43.9x grep) with pure-Python fallback
 ├── core/                           # 11 modules: agent loop, runtime_ctx (contextvars/file locks/atomic writes), context engine, cost ledger, plugin lifecycle, LLM client, config, sessions, autonomy
 │   ├── agent.py  autonomy.py  component.py  config.py  context_engine.py  cost_ledger.py  llm.py  plugin.py  plugin_lifecycle.py  runtime_ctx.py  sessions.py
-├── orchestration/                  # 8 modules: Director->Executor->Verifier DAG, spec hard-gate, contracts, hooks, ledger
-│   ├── automations.py  contract.py  hooks.py  orchestrator.py  run_ledger.py  spec_workflow.py  system1.py  team.py
+├── orchestration/                  # 10 modules: Director->Executor->Verifier DAG, heterogeneous multi-model swarm, spec hard-gate, contracts, hooks, ledger
+│   ├── automations.py  contract.py  hooks.py  orchestrator.py  run_ledger.py  spec_workflow.py  subagent.py  swarm.py  system1.py  team.py
 ├── execution/                      # 13 modules: tools, bg_proc, worktree pool, stateful CDP E2E & visual verify, mobile bridge, Compose stack, cross-OS native sandbox, Git checkpoints, proc, PowerShell, Docker pool
 │   ├── bg_proc.py  browser_verify.py  cdp_browser.py  checkpoint.py  compose_stack.py  docker_sandbox.py  mobile_bridge.py  powershell.py  proc.py  sandbox.py  tools.py  visual_verify.py  worktree.py
 ├── codebase/                       # 8 orthogonal static code intelligence, profile & diagnostics modules
