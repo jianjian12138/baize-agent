@@ -20,7 +20,8 @@ __all__ = ["register", "run_all", "CASES", "PUBLIC_BENCHMARKS", "VALID_STATUSES"
 
 def coverage_report() -> dict:
     counts = {s: sum(1 for b in PUBLIC_BENCHMARKS if b["status"] == s) for s in VALID_STATUSES}
-    return {"benchmarks": PUBLIC_BENCHMARKS, "counts": counts, "honest_note": "status reflects capability coverage only"}
+    return {"benchmarks": PUBLIC_BENCHMARKS, "counts": counts,
+            "honest_note": "baize does not execute public harnesses; status reflects capability coverage only."}
 
 def register(name: str):
     def deco(fn): CASES[name] = fn; return fn
@@ -165,7 +166,7 @@ def run_all(cfg: dict | None = None) -> dict:
         t0 = time.perf_counter()
         try: detail, ok = str(fn(cfg)), True
         except Exception as e: detail, ok = f"{type(e).__name__}: {e}", False
-        cases.append({"name": name, "passed": ok, "ms": round((time.perf_counter() - t0) * 1000, 2), "detail": detail})
+        cases.append({"name": name, "ok": ok, "passed": ok, "ms": round((time.perf_counter() - t0) * 1000, 2), "detail": detail})
     if tmp: shutil.rmtree(tmp, ignore_errors=True)
     passed = sum(1 for c in cases if c["passed"])
-    return {"passed": passed, "total": len(cases), "cases": cases}
+    return {"passed": passed, "total": len(cases), "all_ok": passed == len(cases), "cases": cases}

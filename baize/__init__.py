@@ -23,4 +23,4 @@ string anywhere by hand — edit it here and run::
 """
 
 __version__ = "50.0.0"
-__codename__ = "Zenith-Apex"
+__codename__ = "ZenithApex"

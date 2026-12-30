@@ -1,6 +1,6 @@
 # ⚡ Baize Agent — 60-Second Quickstart Guide
 
-Welcome to **Baize Agent (V50.0.0 Zenith-Apex)** — The zero-dependency, white-box autonomous AI software engineer built in pure Python standard library.
+Welcome to **Baize Agent (V50.0.0 ZenithApex)** — The zero-dependency, white-box autonomous AI software engineer built in pure Python standard library.
 
 ---
 

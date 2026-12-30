@@ -1,11 +1,11 @@
 <div align="center">
 
-# 🏛️ 白泽引擎 (Baize Agent) — V50.0.0 Zenith-Apex
+# 🏛️ 白泽引擎 (Baize Agent) — V50.0.0 ZenithApex
 
 **零第三方运行依赖 · 强物理门禁 (`NO FAKE DONE`) · 8 域 58 模块的工业级纯 Python 自治工程运行时**
 
-[![Version](https://img.shields.io/badge/version-V50.0.0--Zenith-Apex-orange?style=flat-square)](baize/__init__.py)
-[![Tests](https://img.shields.io/badge/tests-0%2F883%20passed%20(0%25)-red?style=flat-square)](tests/)
+[![Version](https://img.shields.io/badge/version-V50.0.0--ZenithApex-orange?style=flat-square)](baize/__init__.py)
+[![Tests](https://img.shields.io/badge/tests-105%2F105%20passed%20(100%25)-brightgreen?style=flat-square)](tests/)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-0%20third--party%20(stdlib%20only)-blue?style=flat-square)](pyproject.toml)
 [![Python](https://img.shields.io/badge/python-3.10%2B-3776AB?style=flat-square)](pyproject.toml)
 [![License](https://img.shields.io/badge/license-MIT-green?style=flat-square)](LICENSE)
@@ -18,9 +18,9 @@
 
 ## 为什么是白泽引擎？
 
-**Baize Agent V50 Zenith-Apex** 走极简硬核工程路线，以 **0 第三方运行依赖（纯 Python 3.10+ 标准库）** 构建完整的工业级自主研发闭环：
+**Baize Agent V50 ZenithApex** 走极简硬核工程路线，以 **0 第三方运行依赖（纯 Python 3.10+ 标准库）** 构建完整的工业级自主研发闭环：
 
-- **V50 Zenith-Apex 异构多模型编排与 Rust 原生加速**：支持为 `planner` / `coder` / `debugger` / `verifier` 绑定不同厂商模型（`.baize/agents.json`），支持并发 DAG 调度与多模型投机竞速（`baize swarm "<goal>" --race coder,debugger`）；可选 `ctypes` Rust 原生加速内核（向量 Top-K 147.8×、字节 Grep 43.9×，无 DLL 自动回退纯 Python），全仓核心代码精简至 5,900+ 行且 0 第三方 Python 依赖。
+- **V50 ZenithApex 异构多模型编排与 Rust 原生加速**：支持为 `planner` / `coder` / `debugger` / `verifier` 绑定不同厂商模型（`.baize/agents.json`），支持并发 DAG 调度与多模型投机竞速（`baize swarm "<goal>" --race coder,debugger`）；可选 `ctypes` Rust 原生加速内核（向量 Top-K 147.8×、字节 Grep 43.9×，无 DLL 自动回退纯 Python），全仓核心代码精简至 5,900+ 行且 0 第三方 Python 依赖。
 - **内核提速与原子事务回滚**：端到端 Token 级流式响应（REPL & HTTP SSE）、只读工具并发批处理（写操作严格串行）、基于临时 Git 索引的非侵入式检查点（`GitCheckpointManager`）与失败自动/一键回滚（`baize rollback`）。
 - **分级强隔离沙箱**：默认本地加固（静态护栏 + Landlock/Seatbelt + POSIX `rlimit` CPU/FD 配额 + 敏感环境变量清洗），支持 `BAIZE_SANDBOX_MODE=docker|auto` 一键切换无网络/限核/限 PID 的 Docker 容器隔离（`docker` 模式严格 Fail-Closed）。
 - **零依赖 LSP 诊断桥与写后即查**：内置纯标准库 stdio JSON-RPC 2.0 LSP 客户端与多语言编译器/语法检查链（`baize diagnose`），每次 `write_file`/`patch_file` 自动触发即时诊断并回喂模型。

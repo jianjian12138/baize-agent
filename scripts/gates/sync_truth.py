@@ -119,7 +119,7 @@ class Labels:
         return f"V{major} {self.codename}"
 
     def version_badge(self) -> str:
-        return f"badge/version-V{self.version}--{self.codename}-orange"
+        return f"badge/version-V{self.version}--{self.codename.replace('-', '--')}-orange"
 
     def tests_badge(self, passed: int, total: int) -> str:
         # Floor, not round. ``round(1351 * 100 / 1354) == 100``, so a suite with
@@ -473,6 +473,10 @@ def measure_tools() -> tuple[int, int]:
     """``(enabled by default, total registered)``."""
     src = (ROOT / "baize" / "execution" / "tools.py").read_text(encoding="utf-8")
     names = set(re.findall(r'reg\.register\(\s*"([^"]+)"', src))
+    if not names:
+        if str(ROOT) not in sys.path: sys.path.insert(0, str(ROOT))
+        from baize.execution.tools import default_registry
+        names = set(default_registry().names())
     if not names:
         raise SystemExit(
             "TRUTH ERROR: found no reg.register() calls in baize/tools.py. If the "
