@@ -1,136 +1,77 @@
-"""Autonomy policy levels and execution mode resolution (plan / act / autonomous)."""
-
+"""Autonomy policy, Plan Mode, and authoritative named Mode bundles."""
 from __future__ import annotations
 
-# ===========================================================================
-# Section: autonomy.py
-# ===========================================================================
-
-from ..execution.tools import command_allowed
-
-# Tools that never mutate the workspace / environment.
-READONLY_TOOLS = {
-    "read_file", "list_dir", "search_skills", "load_skill",
-    "memory_recall", "lsp_definition", "lsp_references",
-    "lsp_hover", "verify_ui",
-}
-
-# Tools that can irreversibly change state / run untrusted logic.
-DANGEROUS_TOOLS = {"bash", "run_skill"}
+from dataclasses import dataclass
+from .config import load_config
 
 VALID_LEVELS = ("supervised", "balanced", "autonomous")
+VALID_MODES = ("coding", "eval", "autonomous", "safe-review")
+MODES: dict[str, dict] = {
+    "coding": {"autonomy": "balanced", "plan_mode": False, "loop": "default"},
+    "eval": {"autonomy": "supervised", "plan_mode": False, "loop": "programmatic"},
+    "autonomous": {"autonomy": "autonomous", "plan_mode": False, "loop": "default"},
+    "safe-review": {"autonomy": "supervised", "plan_mode": True, "loop": "default"},
+}
+READONLY_TOOLS = frozenset({
+    "read_file", "list_dir", "search_skills", "load_skill", "memory_recall",
+    "lsp_definition", "lsp_references", "lsp_hover", "verify_ui",
+})
 
-# Estimated token budget at which we force a downgrade (configurable).
-DEFAULT_COST_CAP = 200_000
 
-
+@dataclass
 class AutonomyPolicy:
-    """Decides whether a tool call is permitted under the current autonomy."""
+    level: str = "balanced"
+    plan_mode: bool = False
+    cost_cap: int = 200_000
+    tokens_used: int = 0
+    downgraded: bool = False
 
-    def __init__(self, level: str = "balanced", cost_cap: int = DEFAULT_COST_CAP,
-                 approver=None):
-        if level not in VALID_LEVELS:
-            level = "balanced"
-        self.level = level
-        self.cost_cap = cost_cap
-        self._spent = 0
-        self.downgraded = False
-        # Optional human-in-the-loop approver for supervised mode:
-        #   callable(tool, args) -> bool
-        self.approver = approver
+    def __post_init__(self) -> None:
+        if self.level not in VALID_LEVELS:
+            raise ValueError(f"Invalid autonomy level {self.level!r}; expected {VALID_LEVELS}")
 
-    # --- cost accounting (token runaway guard) ---------------------------
-    def record_cost(self, tokens: int) -> None:
-        self._spent += max(0, tokens)
-        if self.cost_cap and self._spent > self.cost_cap and self.level != "supervised":
+    def record_tokens(self, tokens: int) -> None:
+        self.tokens_used += max(0, int(tokens))
+        if self.cost_cap > 0 and self.tokens_used > self.cost_cap and self.level != "supervised":
             self.level = "supervised"
             self.downgraded = True
 
-    @property
-    def spent(self) -> int:
-        return self._spent
-
-    # --- the gate ---------------------------------------------------------
-    def allow(self, tool: str, args: dict | None = None) -> tuple[bool, str]:
-        args = args or {}
-        if self.level == "supervised":
-            if tool in READONLY_TOOLS:
-                return True, ""
-            if self.approver and self.approver(tool, args):
-                return True, ""
-            return False, "supervised mode allows read-only tools only"
-        if self.level == "balanced":
-            if tool == "run_skill":
-                return False, "balanced mode blocks 'run_skill' (needs review)"
-            if tool == "bash":
-                ok, reason = command_allowed(args.get("command", ""))
-                if not ok:
-                    return False, f"balanced mode: {reason}"
-                return True, ""
-            return True, ""
-        # autonomous: everything permitted (hooks/fail-closed still apply)
+    def allow(self, tool_name: str, args: dict | None = None) -> tuple[bool, str]:
+        if self.plan_mode and tool_name not in READONLY_TOOLS:
+            return False, f"plan_mode blocks non-readonly tool '{tool_name}'"
+        if self.level == "supervised" and tool_name not in READONLY_TOOLS:
+            return False, f"supervised autonomy blocks '{tool_name}'"
+        if self.level == "balanced" and tool_name == "bash":
+            cmd = str((args or {}).get("command", "")).lower()
+            for pat in ("rm -rf", "mkfs", "dd if=", ":(){", "shutdown", "reboot"):
+                if pat in cmd:
+                    return False, f"balanced autonomy blocks destructive command ({pat})"
         return True, ""
 
 
-_LEVEL_NUM_MAP = {
-    "1": "supervised",
-    "2": "balanced",
-    "3": "autonomous",
-}
-
-
 def resolve_autonomy_level(cfg: dict | None = None) -> str:
-    """Resolve effective autonomy level from BAIZE_YOLO_MODE / BAIZE_AUTONOMY / BAIZE_AUTONOMY_LEVEL."""
-    cfg = cfg or {}
-    if str(cfg.get("BAIZE_YOLO_MODE", "0")).strip() == "1":
-        return "autonomous"
-    explicit = (cfg.get("BAIZE_AUTONOMY") or "").strip()
-    if explicit in ("supervised", "autonomous"):
-        return explicit
-    numeric = str(cfg.get("BAIZE_AUTONOMY_LEVEL", "")).strip()
-    if numeric in _LEVEL_NUM_MAP:
-        return _LEVEL_NUM_MAP[numeric]
-    return explicit if explicit in VALID_LEVELS else "balanced"
-
-
-def build_policy(cfg: dict | None = None, level: str | None = None,
-                 cost_cap: int | None = None) -> AutonomyPolicy:
-    """Construct a policy from config (BAIZE_AUTONOMY / BAIZE_AUTONOMY_LEVEL / BAIZE_YOLO_MODE)."""
-    from .config import load_config
     cfg = cfg or load_config()
-    lvl = level or resolve_autonomy_level(cfg)
-    cap = cost_cap if cost_cap is not None else \
-        int(cfg.get("BAIZE_AUTONOMY_COST_CAP", str(DEFAULT_COST_CAP)))
-    return AutonomyPolicy(level=lvl, cost_cap=cap)
-
-# ===========================================================================
-# Section: modes.py
-# ===========================================================================
-
-# mode name -> bundle. ``loop`` is "default" or "programmatic".
-MODES: dict[str, dict] = {
-    "coding":      {"autonomy": "balanced",   "plan_mode": False, "loop": "default"},
-    "eval":        {"autonomy": "supervised", "plan_mode": False, "loop": "programmatic"},
-    "autonomous":  {"autonomy": "autonomous", "plan_mode": False, "loop": "default"},
-    "safe-review": {"autonomy": "supervised", "plan_mode": True,  "loop": "default"},
-}
-
-VALID_MODES = tuple(MODES)
+    lvl = str(cfg.get("BAIZE_AUTONOMY", "balanced")).strip().lower()
+    return lvl if lvl in VALID_LEVELS else "balanced"
 
 
 def resolve_mode(cfg: dict | None = None) -> dict:
-    """Return the effective bundle, honoring BAIZE_MODE authority.
-
-    When ``BAIZE_MODE`` is set and known, its bundle wins. Otherwise we fall
-    back to the scalar sliders (BAIZE_AUTONOMY / BAIZE_PLAN_MODE). Always
-    returns ``{"autonomy": str, "plan_mode": bool, "loop": str}``.
-    """
-    cfg = cfg or {}
-    mode = (cfg.get("BAIZE_MODE", "") or "").strip()
-    if mode and mode in MODES:
+    cfg = cfg or load_config()
+    mode = str(cfg.get("BAIZE_MODE", "")).strip().lower()
+    if mode in MODES:
         return dict(MODES[mode])
-    level = resolve_autonomy_level(cfg)
-    if level not in VALID_LEVELS:  # defensive: unknown level -> balanced
-        level = "balanced"
-    plan_mode = str(cfg.get("BAIZE_PLAN_MODE", "0")) == "1"
-    return {"autonomy": level, "plan_mode": plan_mode, "loop": "default"}
+    return {
+        "autonomy": resolve_autonomy_level(cfg),
+        "plan_mode": str(cfg.get("BAIZE_PLAN_MODE", "0")).lower() in ("1", "true"),
+        "loop": "default",
+    }
+
+
+def build_policy(cfg: dict | None = None) -> AutonomyPolicy:
+    cfg = cfg or load_config()
+    m = resolve_mode(cfg)
+    return AutonomyPolicy(
+        level=m["autonomy"],
+        plan_mode=bool(m["plan_mode"]),
+        cost_cap=int(cfg.get("BAIZE_AUTONOMY_COST_CAP", 200_000) or 200_000),
+    )

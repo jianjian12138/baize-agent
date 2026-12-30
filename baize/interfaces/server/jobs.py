@@ -1,260 +1,77 @@
-"""SQLite WAL persistent async job queue and sliding-window HTTP rate limiter.
-
-Provides production-grade async job orchestration using only Python's standard
-library ``sqlite3`` and ``concurrent.futures.ThreadPoolExecutor``:
-- Persistent job state machine: ``queued -> running -> succeeded | failed | cancelled``.
-- Crash recovery on startup: orphaned ``running`` jobs are honestly marked
-  ``failed (interrupted_by_restart)`` instead of staying stuck forever.
-- Cooperative cancellation via per-job ``threading.Event``.
-- Persisted event log per job enabling both polling and live SSE replay.
-- Sliding-window per-client HTTP rate limiter (returns 429 when exceeded).
-"""
+"""SQLite WAL persistent async job queue & sliding-window rate limiter (zero-leak)."""
 from __future__ import annotations
 
 import json
-import sqlite3
 import threading
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable
 
-__all__ = [
-    "SlidingWindowRateLimiter",
-    "JobStore",
-]
+from ...core.config import load_config
+from ...core.runtime_ctx import open_sqlite
 
 
 class SlidingWindowRateLimiter:
-    """Thread-safe sliding-window per-key HTTP rate limiter."""
-
-    def __init__(self, max_requests: int = 0, window_seconds: float = 60.0) -> None:
-        self.max_requests = max(0, int(max_requests))
-        self.window_seconds = float(window_seconds)
+    def __init__(self, rpm: int = 0) -> None:
+        self.rpm = rpm
         self._lock = threading.Lock()
-        self._buckets: dict[str, list[float]] = {}
+        self._hits: dict[str, list[float]] = {}
 
-    def allow(self, key: str, now: float | None = None) -> tuple[bool, float]:
-        """Return ``(allowed, retry_after_seconds)``. ``max_requests == 0`` disables limiting."""
-        if self.max_requests <= 0:
-            return True, 0.0
-        ts = time.monotonic() if now is None else now
-        cutoff = ts - self.window_seconds
+    def allow(self, key: str) -> bool:
+        if self.rpm <= 0:
+            return True
+        now = time.monotonic()
         with self._lock:
-            hits = [t for t in self._buckets.get(key, []) if t > cutoff]
-            if len(hits) >= self.max_requests:
-                self._buckets[key] = hits
-                retry_after = max(1.0, round(self.window_seconds - (ts - hits[0]), 2))
-                return False, retry_after
-            hits.append(ts)
-            self._buckets[key] = hits
-            return True, 0.0
+            ts = [t for t in self._hits.get(key, []) if now - t < 60.0]
+            if len(ts) >= self.rpm:
+                self._hits[key] = ts
+                return False
+            ts.append(now)
+            self._hits[key] = ts
+            return True
 
 
 class JobStore:
-    """SQLite WAL-backed persistent async job queue with bounded worker pool."""
-
-    def __init__(self, db_path: str | Path, max_workers: int = 2) -> None:
-        self.db_path = Path(db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._lock = threading.Lock()
-        self._cancel_events: dict[str, threading.Event] = {}
-        self._executor = ThreadPoolExecutor(max_workers=max(1, max_workers), thread_name_prefix="baize-job")
-        self._init_db()
-        self.recover_orphaned_jobs()
-
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path), timeout=10.0, check_same_thread=False)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
-        return conn
-
-    def _init_db(self) -> None:
-        with self._lock, self._connect() as conn:
-            conn.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS jobs (
-                    job_id TEXT PRIMARY KEY,
-                    kind TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    payload_json TEXT NOT NULL,
-                    result_json TEXT,
-                    error TEXT,
-                    checkpoint_id TEXT,
-                    created_at REAL NOT NULL,
-                    started_at REAL,
-                    finished_at REAL
-                );
-                CREATE TABLE IF NOT EXISTS job_events (
-                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
-                    job_id TEXT NOT NULL,
-                    kind TEXT NOT NULL,
-                    detail TEXT NOT NULL,
-                    ts REAL NOT NULL
-                );
-                CREATE INDEX IF NOT EXISTS idx_job_events_job_id ON job_events(job_id, seq);
-                """
+    def __init__(self, db_path: str | Path | None = None, cfg: dict | None = None) -> None:
+        self.cfg = cfg or load_config()
+        self.db_path = Path(db_path) if db_path else Path(self.cfg["BAIZE_PERSISTENCE_DIR"]) / "jobs.sqlite3"
+        with open_sqlite(self.db_path) as conn:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, kind TEXT, payload TEXT, "
+                "status TEXT, result TEXT, error TEXT, created_at REAL, updated_at REAL)"
             )
+            conn.execute("UPDATE jobs SET status='queued' WHERE status='running'")  # crash recovery
 
-    def recover_orphaned_jobs(self) -> int:
-        """Mark any stale ``running`` jobs left over from a prior process crash."""
+    def enqueue(self, kind: str, payload: dict[str, Any]) -> str:
+        jid = uuid.uuid4().hex[:12]
         now = time.time()
-        with self._lock, self._connect() as conn:
-            rows = conn.execute("SELECT job_id FROM jobs WHERE status = 'running'").fetchall()
-            if not rows:
-                return 0
-            conn.execute(
-                "UPDATE jobs SET status = 'failed', error = 'interrupted_by_restart', finished_at = ? "
-                "WHERE status = 'running'",
-                (now,),
-            )
-            for r in rows:
-                conn.execute(
-                    "INSERT INTO job_events(job_id, kind, detail, ts) VALUES (?, ?, ?, ?)",
-                    (r["job_id"], "error", "interrupted_by_restart", now),
-                )
-            return len(rows)
+        with open_sqlite(self.db_path) as conn:
+            conn.execute("INSERT INTO jobs VALUES (?, ?, ?, 'queued', '', '', ?, ?)",
+                         (jid, kind, json.dumps(payload), now, now))
+        return jid
 
-    def append_event(self, job_id: str, kind: str, detail: str) -> None:
-        with self._lock, self._connect() as conn:
-            conn.execute(
-                "INSERT INTO job_events(job_id, kind, detail, ts) VALUES (?, ?, ?, ?)",
-                (job_id, kind, detail[:2000], time.time()),
-            )
+    def get(self, jid: str) -> dict[str, Any] | None:
+        with open_sqlite(self.db_path) as conn:
+            row = conn.execute("SELECT id, kind, payload, status, result, error, created_at, updated_at FROM jobs WHERE id=?", (jid,)).fetchone()
+        if not row:
+            return None
+        return {"id": row[0], "kind": row[1], "payload": json.loads(row[2]), "status": row[3],
+                "result": json.loads(row[4]) if row[4] else None, "error": row[5],
+                "created_at": row[6], "updated_at": row[7]}
 
-    def enqueue(
-        self,
-        kind: str,
-        payload: dict[str, Any],
-        worker_fn: Callable[[str, dict[str, Any], threading.Event, Callable[[str, str], None]], dict[str, Any]],
-    ) -> dict[str, Any]:
-        job_id = f"job-{int(time.time())}-{uuid.uuid4().hex[:8]}"
-        now = time.time()
-        cancel_ev = threading.Event()
-        with self._lock, self._connect() as conn:
-            self._cancel_events[job_id] = cancel_ev
-            conn.execute(
-                "INSERT INTO jobs(job_id, kind, status, payload_json, created_at) VALUES (?, ?, 'queued', ?, ?)",
-                (job_id, kind, json.dumps(payload, ensure_ascii=False), now),
-            )
-            conn.execute(
-                "INSERT INTO job_events(job_id, kind, detail, ts) VALUES (?, 'queued', ?, ?)",
-                (job_id, f"enqueued {kind} job", now),
-            )
+    def update(self, jid: str, status: str, result: Any = None, error: str = "") -> None:
+        with open_sqlite(self.db_path) as conn:
+            conn.execute("UPDATE jobs SET status=?, result=?, error=?, updated_at=? WHERE id=?",
+                         (status, json.dumps(result) if result is not None else "", error, time.time(), jid))
 
-        def _run() -> None:
-            if cancel_ev.is_set():
-                return
-            with self._lock, self._connect() as conn:
-                cur = conn.execute("SELECT status FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
-                if not cur or cur["status"] != "queued":
-                    return
-                conn.execute(
-                    "UPDATE jobs SET status = 'running', started_at = ? WHERE job_id = ?",
-                    (time.time(), job_id),
-                )
-            self.append_event(job_id, "running", f"started {kind}")
-            try:
-                res = worker_fn(
-                    job_id,
-                    payload,
-                    cancel_ev,
-                    lambda k, d: self.append_event(job_id, k, d),
-                )
-                final_status = "cancelled" if cancel_ev.is_set() else "succeeded"
-                cp_id = res.get("checkpoint_id") if isinstance(res, dict) else None
-                with self._lock, self._connect() as conn:
-                    conn.execute(
-                        "UPDATE jobs SET status = ?, result_json = ?, checkpoint_id = ?, finished_at = ? "
-                        "WHERE job_id = ?",
-                        (final_status, json.dumps(res, ensure_ascii=False), cp_id, time.time(), job_id),
-                    )
-                self.append_event(job_id, final_status, "job completed")
-            except Exception as exc:  # noqa: BLE001
-                final_status = "cancelled" if cancel_ev.is_set() else "failed"
-                with self._lock, self._connect() as conn:
-                    conn.execute(
-                        "UPDATE jobs SET status = ?, error = ?, finished_at = ? WHERE job_id = ?",
-                        (final_status, f"{type(exc).__name__}: {exc}", time.time(), job_id),
-                    )
-                self.append_event(job_id, final_status, str(exc))
-            finally:
-                with self._lock:
-                    self._cancel_events.pop(job_id, None)
+    def cancel(self, jid: str) -> bool:
+        with open_sqlite(self.db_path) as conn:
+            cur = conn.execute("UPDATE jobs SET status='cancelled', updated_at=? WHERE id=? AND status IN ('queued','running')",
+                               (time.time(), jid))
+            return cur.rowcount > 0
 
-        self._executor.submit(_run)
-        return self.get(job_id) or {"job_id": job_id, "status": "queued"}
-
-    def cancel(self, job_id: str) -> dict[str, Any] | None:
-        with self._lock, self._connect() as conn:
-            row = conn.execute("SELECT status FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
-            if not row:
-                return None
-            ev = self._cancel_events.get(job_id)
-            if ev is not None:
-                ev.set()
-            if row["status"] == "queued":
-                conn.execute(
-                    "UPDATE jobs SET status = 'cancelled', finished_at = ? WHERE job_id = ?",
-                    (time.time(), job_id),
-                )
-                conn.execute(
-                    "INSERT INTO job_events(job_id, kind, detail, ts) VALUES (?, 'cancelled', 'cancelled before start', ?)",
-                    (job_id, time.time()),
-                )
-            elif row["status"] == "running":
-                conn.execute(
-                    "INSERT INTO job_events(job_id, kind, detail, ts) VALUES (?, 'cancel_requested', 'cooperative cancel signaled', ?)",
-                    (job_id, time.time()),
-                )
-        return self.get(job_id)
-
-    def _row_to_dict(self, row: sqlite3.Row, events: list[dict[str, Any]] | None = None) -> dict[str, Any]:
-        d: dict[str, Any] = {
-            "job_id": row["job_id"],
-            "kind": row["kind"],
-            "status": row["status"],
-            "payload": json.loads(row["payload_json"]) if row["payload_json"] else {},
-            "result": json.loads(row["result_json"]) if row["result_json"] else None,
-            "error": row["error"],
-            "checkpoint_id": row["checkpoint_id"],
-            "created_at": row["created_at"],
-            "started_at": row["started_at"],
-            "finished_at": row["finished_at"],
-        }
-        if events is not None:
-            d["events"] = events
-        return d
-
-    def get(self, job_id: str, include_events: bool = True) -> dict[str, Any] | None:
-        with self._lock, self._connect() as conn:
-            row = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
-            if not row:
-                return None
-            events = None
-            if include_events:
-                ev_rows = conn.execute(
-                    "SELECT seq, kind, detail, ts FROM job_events WHERE job_id = ? ORDER BY seq ASC LIMIT 200",
-                    (job_id,),
-                ).fetchall()
-                events = [dict(r) for r in ev_rows]
-            return self._row_to_dict(row, events)
-
-    def list_jobs(self, status: str = "", limit: int = 50) -> list[dict[str, Any]]:
-        with self._lock, self._connect() as conn:
-            if status:
-                rows = conn.execute(
-                    "SELECT * FROM jobs WHERE status = ? ORDER BY created_at DESC LIMIT ?",
-                    (status, limit),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?",
-                    (limit,),
-                ).fetchall()
-            return [self._row_to_dict(r) for r in rows]
-
-    def shutdown(self, wait: bool = False) -> None:
-        self._executor.shutdown(wait=wait)
+    def list(self, limit: int = 50) -> list[dict[str, Any]]:
+        with open_sqlite(self.db_path) as conn:
+            rows = conn.execute("SELECT id, kind, status, created_at, updated_at FROM jobs ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()
+        return [{"id": r[0], "kind": r[1], "status": r[2], "created_at": r[3], "updated_at": r[4]} for r in rows]

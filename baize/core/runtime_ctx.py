@@ -1,37 +1,35 @@
-"""V49.0.0 Zenith: Per-session contextvars isolation, optimistic file-read locking & crash-safe atomic writes."""
+"""Contextvars execution isolation, optimistic file-read tracker, atomic writes, and SQLite DB helper."""
 from __future__ import annotations
 
 import contextlib
 import contextvars
 import hashlib
 import os
+import sqlite3
 import tempfile
 import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Callable, Iterator
 
 
 @dataclass(frozen=True)
 class ExecutionContext:
-    """Immutable per-session / per-worktree runtime context bound via ``contextvars``."""
-
     workspace: Path | None = None
     session_id: str = ""
     tenant_id: str = ""
     sandbox_mode: str = ""
-    on_tool_output: Callable[[str, str, str], None] | None = None
+    on_tool_output: Callable[[str, str], None] | None = None
 
 
-_CURRENT_CTX: contextvars.ContextVar[ExecutionContext | None] = contextvars.ContextVar(
-    "baize_execution_context",
-    default=None,
+_CTX_VAR: contextvars.ContextVar[ExecutionContext] = contextvars.ContextVar(
+    "baize_exec_ctx", default=ExecutionContext()
 )
 
 
-def get_execution_context() -> ExecutionContext | None:
-    return _CURRENT_CTX.get()
+def get_execution_context() -> ExecutionContext:
+    return _CTX_VAR.get()
 
 
 @contextlib.contextmanager
@@ -41,56 +39,36 @@ def execution_context(
     session_id: str | None = None,
     tenant_id: str | None = None,
     sandbox_mode: str | None = None,
-    on_tool_output: Callable[[str, str, str], None] | None = None,
+    on_tool_output: Callable[[str, str], None] | None = None,
 ) -> Iterator[ExecutionContext]:
-    parent = _CURRENT_CTX.get()
-    ws_path: Path | None
-    if workspace is not None and str(workspace).strip():
-        ws_path = Path(workspace).resolve()
-    elif parent is not None:
-        ws_path = parent.workspace
-    else:
-        ws_path = None
-
-    ctx = ExecutionContext(
-        workspace=ws_path,
-        session_id=session_id if session_id is not None else (parent.session_id if parent else ""),
-        tenant_id=tenant_id if tenant_id is not None else (parent.tenant_id if parent else ""),
-        sandbox_mode=sandbox_mode if sandbox_mode is not None else (parent.sandbox_mode if parent else ""),
-        on_tool_output=on_tool_output if on_tool_output is not None else (parent.on_tool_output if parent else None),
+    cur = _CTX_VAR.get()
+    nxt = ExecutionContext(
+        workspace=Path(workspace).resolve() if workspace is not None else cur.workspace,
+        session_id=session_id if session_id is not None else cur.session_id,
+        tenant_id=tenant_id if tenant_id is not None else cur.tenant_id,
+        sandbox_mode=sandbox_mode if sandbox_mode is not None else cur.sandbox_mode,
+        on_tool_output=on_tool_output if on_tool_output is not None else cur.on_tool_output,
     )
-    tok = _CURRENT_CTX.set(ctx)
+    tok = _CTX_VAR.set(nxt)
     try:
-        yield ctx
+        yield nxt
     finally:
-        _CURRENT_CTX.reset(tok)
+        _CTX_VAR.reset(tok)
 
 
-def current_workspace(cfg: dict[str, Any] | None = None, fallback: str | Path = ".") -> Path:
-    ctx = _CURRENT_CTX.get()
-    if ctx is not None and ctx.workspace is not None:
-        return ctx.workspace
-    raw = (cfg or {}).get("BAIZE_WORKSPACE_DIR") if isinstance(cfg, dict) else None
-    if raw and str(raw).strip():
-        return Path(str(raw)).resolve()
-    return Path(fallback).resolve()
+def current_workspace(fallback: Path) -> Path:
+    return _CTX_VAR.get().workspace or fallback
 
 
-def current_session_id(default: str = "default") -> str:
-    ctx = _CURRENT_CTX.get()
-    if ctx is not None and ctx.session_id:
-        return ctx.session_id
-    return default
+def current_session_id() -> str:
+    return _CTX_VAR.get().session_id
 
 
-def emit_tool_output(tool_name: str, stream: str, chunk: str) -> None:
-    if not chunk:
-        return
-    ctx = _CURRENT_CTX.get()
-    cb = ctx.on_tool_output if ctx is not None else None
-    if cb is not None:
+def emit_tool_output(tool_name: str, chunk: str) -> None:
+    cb = _CTX_VAR.get().on_tool_output
+    if cb is not None and chunk:
         try:
-            cb(tool_name, stream, chunk)
+            cb(tool_name, chunk)
         except Exception:
             pass
 
@@ -101,106 +79,69 @@ class FileReadSnapshot:
     mtime_ns: int
     size: int
     sha256: str
-    recorded_at: float
+    read_at: float
 
 
 class FileReadTracker:
-    """Thread-safe per-session tracker of file read snapshots for optimistic locking."""
-
-    def __init__(self, max_entries: int = 2048) -> None:
+    def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._max_entries = max(64, int(max_entries))
-        self._records: dict[tuple[str, str], FileReadSnapshot] = {}
+        self._reads: dict[str, FileReadSnapshot] = {}
 
     @staticmethod
     def _stat_and_hash(path: Path) -> tuple[int, int, str] | None:
         try:
             st = path.stat()
-            data = path.read_bytes()
-            digest = hashlib.sha256(data).hexdigest()
-            return st.st_mtime_ns, st.st_size, digest
+            return st.st_mtime_ns, st.st_size, hashlib.sha256(path.read_bytes()).hexdigest()
         except OSError:
             return None
 
-    def record_read(self, path: str | Path, *, session_id: str | None = None) -> FileReadSnapshot | None:
+    def record_read(self, path: str | Path) -> FileReadSnapshot | None:
         p = Path(path).resolve()
         info = self._stat_and_hash(p)
         if info is None:
             return None
-        sid = session_id if session_id is not None else current_session_id()
-        snap = FileReadSnapshot(
-            path=str(p),
-            mtime_ns=info[0],
-            size=info[1],
-            sha256=info[2],
-            recorded_at=time.time(),
-        )
+        snap = FileReadSnapshot(str(p), info[0], info[1], info[2], time.monotonic())
         with self._lock:
-            if len(self._records) >= self._max_entries:
-                oldest = sorted(self._records.items(), key=lambda kv: kv[1].recorded_at)[: max(1, self._max_entries // 10)]
-                for k, _ in oldest:
-                    self._records.pop(k, None)
-            self._records[(sid, str(p))] = snap
+            self._reads[str(p)] = snap
         return snap
 
-    def get_snapshot(self, path: str | Path, *, session_id: str | None = None) -> FileReadSnapshot | None:
-        p = str(Path(path).resolve())
-        sid = session_id if session_id is not None else current_session_id()
+    def get_snapshot(self, path: str | Path) -> FileReadSnapshot | None:
         with self._lock:
-            return self._records.get((sid, p))
+            return self._reads.get(str(Path(path).resolve()))
 
-    def verify_fresh(
-        self,
-        path: str | Path,
-        *,
-        require_prior_read: bool = False,
-        session_id: str | None = None,
-    ) -> tuple[bool, str]:
+    def verify_fresh(self, path: str | Path, *, require_read: bool = False) -> tuple[bool, str]:
         p = Path(path).resolve()
-        if not p.exists():
-            return True, ""
-        snap = self.get_snapshot(p, session_id=session_id)
+        key = str(p)
+        with self._lock:
+            snap = self._reads.get(key)
         if snap is None:
-            if require_prior_read:
-                return (
-                    False,
-                    f"read-before-edit policy requires calling read_file on existing file '{p.name}' before editing.",
-                )
-            return True, ""
-        cur = self._stat_and_hash(p)
-        if cur is None:
-            return False, f"file '{p.name}' became unreadable before write."
-        cur_mtime, cur_size, cur_hash = cur
-        if cur_hash != snap.sha256:
-            return (
-                False,
-                f"stale file conflict: '{p.name}' was modified externally since it was last read "
-                f"(expected sha256={snap.sha256[:12]}, current={cur_hash[:12]}). "
-                "Call read_file to inspect the latest version before editing.",
-            )
+            return (False, f"File {p} must be read via read_file before editing.") if (require_read and p.exists()) else (True, "")
+        info = self._stat_and_hash(p)
+        if info is None:
+            return (False, f"File {p} no longer exists on disk since last read.") if p.exists() else (True, "")
+        if info[0] != snap.mtime_ns or info[1] != snap.size or info[2] != snap.sha256:
+            return False, f"File {p} changed on disk since last read (stale read); re-read before editing."
         return True, ""
 
-    def clear(self, session_id: str | None = None) -> None:
+    def clear(self, path: str | Path | None = None) -> None:
         with self._lock:
-            if session_id is None:
-                self._records.clear()
+            if path is None:
+                self._reads.clear()
             else:
-                for k in [k for k in self._records if k[0] == session_id]:
-                    self._records.pop(k, None)
+                self._reads.pop(str(Path(path).resolve()), None)
 
 
-_GLOBAL_FILE_TRACKER = FileReadTracker()
+_TRACKER = FileReadTracker()
 
 
 def get_file_read_tracker() -> FileReadTracker:
-    return _GLOBAL_FILE_TRACKER
+    return _TRACKER
 
 
-def atomic_write_bytes(path: str | Path, data: bytes) -> Path:
-    target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
-    tmp_path = Path(tmp_name)
+def atomic_write_bytes(path: str | Path, data: bytes) -> None:
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{p.name}.", suffix=".tmp", dir=str(p.parent))
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(data)
@@ -209,20 +150,30 @@ def atomic_write_bytes(path: str | Path, data: bytes) -> Path:
                 os.fsync(f.fileno())
             except OSError:
                 pass
-        try:
-            if target.exists():
-                os.chmod(tmp_path, target.stat().st_mode & 0o7777)
-        except OSError:
-            pass
-        os.replace(tmp_path, target)
+        os.replace(tmp, str(p))
     except Exception:
         try:
-            tmp_path.unlink(missing_ok=True)
+            os.unlink(tmp)
         except OSError:
             pass
         raise
-    return target
 
 
-def atomic_write_text(path: str | Path, content: str, encoding: str = "utf-8") -> Path:
-    return atomic_write_bytes(path, content.encode(encoding))
+def atomic_write_text(path: str | Path, text: str, encoding: str = "utf-8") -> None:
+    atomic_write_bytes(path, text.encode(encoding))
+
+
+@contextlib.contextmanager
+def open_sqlite(db_path: str | Path, timeout: float = 10.0) -> Iterator[sqlite3.Connection]:
+    """Safe SQLite context manager that commits/rolls back AND always closes the connection."""
+    p = Path(db_path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(p), timeout=timeout)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA temp_store=MEMORY")
+    try:
+        with conn:
+            yield conn
+    finally:
+        conn.close()
